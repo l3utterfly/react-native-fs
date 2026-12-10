@@ -538,32 +538,35 @@ catch (const hresult_error& ex)
 winrt::fire_and_forget ReactNativeFs::exists(std::wstring filePath, ReactPromise<bool> promise) noexcept
 try
 {
-    size_t fileLength{ filePath.length() };
+    // Like Android's File.exists and iOS's fileExistsAtPath, any path that does
+    // not name an existing item resolves false: a missing parent directory, or
+    // invalid syntax such as `${dir}/https://host/icon.jpg`. Upstream rejected
+    // everything except ERROR_FILE_NOT_FOUND.
+    co_await winrt::resume_background();
 
-    if (fileLength <= 0) {
+    std::filesystem::path path(filePath);
+    path.make_preferred();
+    if (!path.is_absolute()) {
         promise.Resolve(false);
+        co_return;
     }
-    else {
-        bool hasTrailingSlash{ filePath[fileLength - 1] == '\\' || filePath[fileLength - 1] == '/' };
-        std::filesystem::path path(hasTrailingSlash ? filePath.substr(0, fileLength - 1) : filePath);
+    path = path.lexically_normal();
+    // Accept a trailing separator on files and folders, except on a root.
+    if (!path.has_filename() && path.has_relative_path()) {
+        path = path.parent_path();
+    }
 
-        winrt::hstring directoryPath, fileName;
-        splitPath(filePath, directoryPath, fileName);
-        StorageFolder folder{ co_await StorageFolder::GetFolderFromPathAsync(directoryPath) };
-        if (fileName.size() > 0) {
-            co_await folder.GetItemAsync(fileName);
-        }
-        promise.Resolve(true);
+    std::wstring nativePath = path.wstring();
+    if (nativePath.rfind(L"\\\\?\\", 0) != 0) {
+        nativePath = nativePath.rfind(L"\\\\", 0) == 0
+            ? L"\\\\?\\UNC\\" + nativePath.substr(2)
+            : L"\\\\?\\" + nativePath;
     }
+    promise.Resolve(::GetFileAttributesW(nativePath.c_str()) != INVALID_FILE_ATTRIBUTES);
 }
-catch (const hresult_error& ex)
+catch (...)
 {
-    hresult result{ ex.code() };
-    if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) {
-        promise.Resolve(false);
-    }
-    // "Failed to check if file or directory exists.
-    promise.Reject(winrt::to_string(ex.message()).c_str());
+    promise.Resolve(false);
 }
 
 
