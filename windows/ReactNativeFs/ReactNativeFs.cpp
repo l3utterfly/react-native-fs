@@ -699,8 +699,10 @@ try
     Streams::IRandomAccessStream stream{ co_await file.OpenReadAsync() };
     stream.Seek(position);
 
-    stream.ReadAsync(buffer, length, Streams::InputStreamOptions::None);
-    std::string result{ winrt::to_string(Cryptography::CryptographicBuffer::EncodeToBase64String(buffer)) };
+    // ReadAsync may fill and return a different buffer; encoding before it
+    // completes returns an empty string.
+    Streams::IBuffer data{ co_await stream.ReadAsync(buffer, static_cast<uint32_t>(length), Streams::InputStreamOptions::None) };
+    std::string result{ winrt::to_string(Cryptography::CryptographicBuffer::EncodeToBase64String(data)) };
 
     promise.Resolve(result);
 }
