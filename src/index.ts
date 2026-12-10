@@ -278,7 +278,7 @@ export async function stat(filepath: string): Promise<StatResultT> {
   return {
     path: filepath,
     ctime: new Date(result.ctime * 1000),
-    mtime: new Date(result.mtime * 1000),
+    mtime: new Date(Math.round(result.mtime * 1000)),
     size: result.size,
     mode: result.mode,
     originalFilepath: result.originalFilepath,

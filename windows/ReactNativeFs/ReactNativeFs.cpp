@@ -636,7 +636,7 @@ try
         auto properties{ co_await item.GetBasicPropertiesAsync() };
         ReactNativeFsSpec_NativeStatResultT fileInfo;
         fileInfo.ctime = winrt::clock::to_time_t(item.DateCreated());
-        fileInfo.mtime = winrt::clock::to_time_t(properties.DateModified());
+        fileInfo.mtime = (properties.DateModified().time_since_epoch().count() - UNIX_EPOCH_IN_WINRT_INTERVAL) / 10000000.0;
         fileInfo.size = properties.Size();
         fileInfo.type = item.IsOfType(StorageItemTypes::Folder) ? "1" : "0";
         promise.Resolve(fileInfo);

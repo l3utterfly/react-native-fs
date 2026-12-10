@@ -643,7 +643,7 @@ class ReactNativeFsModule(reactContext: ReactApplicationContext) :
             if (!file.exists()) throw FileNotFoundException("File does not exist")
             val statMap = Arguments.createMap()
             statMap.putInt("ctime", (file.lastModified() / 1000).toInt())
-            statMap.putInt("mtime", (file.lastModified() / 1000).toInt())
+            statMap.putDouble("mtime", file.lastModified().toDouble() / 1000)
             statMap.putDouble("size", file.length().toDouble())
             statMap.putString("type", if (file.isDirectory) "1" else "0")
             statMap.putString("originalFilepath", originalFilepath)
