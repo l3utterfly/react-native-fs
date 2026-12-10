@@ -17,6 +17,7 @@
 #include <winrt/Windows.Storage.Pickers.h>
 #include <winrt/Windows.Storage.AccessCache.h>
 #include <Shobjidl.h>
+#include <ShlObj.h>
 
 #include "RNFSException.h"
 
@@ -192,6 +193,68 @@ void ReactNativeFs::Initialize(React::ReactContext const &reactContext) noexcept
   m_context = reactContext;
 }
 
+// A packaged app keeps its data in the package's ApplicationData folders. Without package identity
+// (a loose or Steam build) ApplicationData::Current() throws, and the data lives in
+// %LOCALAPPDATA%\<executable name>\ under the package's own folder names (LocalState, LocalCache,
+// TempState, RoamingState): the layout every Layla Windows module follows, see windows/README.md.
+template <typename TPackaged>
+std::wstring AppDataFolder(const wchar_t* unpackagedName, TPackaged&& packaged) noexcept
+{
+    try
+    {
+        return std::wstring{ packaged(ApplicationData::Current()).Path() };
+    }
+    catch (const hresult_error&)
+    {
+    }
+    try
+    {
+        std::filesystem::path root;
+        PWSTR localAppData = nullptr;
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &localAppData)))
+        {
+            root = localAppData;
+        }
+        ::CoTaskMemFree(localAppData);
+        wchar_t executable[MAX_PATH]{};
+        ::GetModuleFileNameW(nullptr, executable, MAX_PATH);
+        const auto folder = root / std::filesystem::path{ executable }.stem() / unpackagedName;
+        std::error_code ignored;
+        std::filesystem::create_directories(folder, ignored);
+        return folder.wstring();
+    }
+    catch (...)
+    {
+        return {};
+    }
+}
+
+std::wstring LocalDataFolder() noexcept
+{
+    return AppDataFolder(L"LocalState", [](ApplicationData const& data) { return data.LocalFolder(); });
+}
+
+// The user's own folders. UserDataPaths is asked first so packaged results stay as they were.
+template <typename TPackaged>
+std::string UserFolder(REFKNOWNFOLDERID unpackagedFolder, TPackaged&& packaged) noexcept
+{
+    try
+    {
+        return to_string(packaged(UserDataPaths::GetDefault()));
+    }
+    catch (const hresult_error&)
+    {
+    }
+    PWSTR path = nullptr;
+    std::string result;
+    if (SUCCEEDED(::SHGetKnownFolderPath(unpackagedFolder, 0, nullptr, &path)))
+    {
+        result = to_string(path);
+    }
+    ::CoTaskMemFree(path);
+    return result;
+}
+
 //
 // RNFS implementations
 //
@@ -199,14 +262,14 @@ ReactNativeFsSpec_Constants ReactNativeFs::GetConstants() noexcept
 {
     ReactNativeFsSpec_Constants res;
     res.MainBundlePath = GetMainBundlePath();
-    res.CachesDirectoryPath = to_string(ApplicationData::Current().LocalCacheFolder().Path());
-    res.DocumentDirectoryPath = to_string(ApplicationData::Current().LocalFolder().Path());
-    res.DownloadDirectoryPath = to_string(UserDataPaths::GetDefault().Downloads());
-    res.ExternalDirectoryPath = to_string(UserDataPaths::GetDefault().Documents());
-    res.TemporaryDirectoryPath = to_string(ApplicationData::Current().TemporaryFolder().Path());
-    res.PicturesDirectoryPath = to_string(UserDataPaths::GetDefault().Pictures());
+    res.CachesDirectoryPath = to_string(AppDataFolder(L"LocalCache", [](ApplicationData const& data) { return data.LocalCacheFolder(); }));
+    res.DocumentDirectoryPath = to_string(LocalDataFolder());
+    res.DownloadDirectoryPath = UserFolder(FOLDERID_Downloads, [](UserDataPaths const& paths) { return paths.Downloads(); });
+    res.ExternalDirectoryPath = UserFolder(FOLDERID_Documents, [](UserDataPaths const& paths) { return paths.Documents(); });
+    res.TemporaryDirectoryPath = to_string(AppDataFolder(L"TempState", [](ApplicationData const& data) { return data.TemporaryFolder(); }));
+    res.PicturesDirectoryPath = UserFolder(FOLDERID_Pictures, [](UserDataPaths const& paths) { return paths.Pictures(); });
     // TODO: Check to see if these can be accessed after package created
-    res.RoamingDirectoryPath = to_string(ApplicationData::Current().RoamingFolder().Path());
+    res.RoamingDirectoryPath = to_string(AppDataFolder(L"RoamingState", [](ApplicationData const& data) { return data.RoamingFolder(); }));
     res.FileTypeRegular = "0";
     res.FileTypeDirectory = "1";
     return res;
@@ -485,7 +548,28 @@ winrt::fire_and_forget ReactNativeFs::getFSInfo(
 ) noexcept
 try
 {
-    auto localFolder{ Windows::Storage::ApplicationData::Current().LocalFolder() };
+    StorageFolder localFolder{ nullptr };
+    try
+    {
+        localFolder = Windows::Storage::ApplicationData::Current().LocalFolder();
+    }
+    catch (const hresult_error&)
+    {
+        // No package identity: measure the volume of the unpackaged data folder (see AppDataFolder).
+    }
+    if (!localFolder)
+    {
+        ULARGE_INTEGER freeBytes{}, totalBytes{};
+        if (!::GetDiskFreeSpaceExW(LocalDataFolder().c_str(), &freeBytes, &totalBytes, nullptr))
+        {
+            throw_last_error();
+        }
+        ReactNativeFsSpec_FSInfoResultT unpackaged;
+        unpackaged.freeSpace = static_cast<double>(freeBytes.QuadPart);
+        unpackaged.totalSpace = static_cast<double>(totalBytes.QuadPart);
+        promise.Resolve(unpackaged);
+        co_return;
+    }
     auto properties{ co_await localFolder.Properties().RetrievePropertiesAsync({L"System.FreeSpace", L"System.Capacity"}) };
 
     ReactNativeFsSpec_FSInfoResultT result;
