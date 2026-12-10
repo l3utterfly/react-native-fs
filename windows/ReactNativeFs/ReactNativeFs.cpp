@@ -850,7 +850,11 @@ try
     StorageFile file{ co_await folder.CreateFileAsync(fileName, CreationCollisionOption::ReplaceExisting) };
 
     Streams::IRandomAccessStream stream{ co_await file.OpenAsync(FileAccessMode::ReadWrite) };
-    co_await stream.WriteAsync(buffer);
+    // DecodeFromBase64String("") returns null, and WriteAsync(null) fails with E_POINTER
+    // ("Invalid pointer"). Empty content leaves the newly created, empty file.
+    if (buffer) {
+        co_await stream.WriteAsync(buffer);
+    }
 
     promise.Resolve();
 }
@@ -887,7 +891,10 @@ try
     Streams::IRandomAccessStream stream{ co_await file.OpenAsync(FileAccessMode::ReadWrite) };
 
     stream.Seek(stream.Size()); // Writes to end of file
-    co_await stream.WriteAsync(buffer);
+    // Null for empty content (see writeFile): appending nothing is a no-op.
+    if (buffer) {
+        co_await stream.WriteAsync(buffer);
+    }
 
     promise.Resolve();
 }
@@ -931,7 +938,10 @@ try
     {
         stream.Seek(position);
     }
-    co_await stream.WriteAsync(buffer);
+    // Null for empty content (see writeFile): writing nothing is a no-op.
+    if (buffer) {
+        co_await stream.WriteAsync(buffer);
+    }
     promise.Resolve();
 }
 catch (const hresult_error& ex)
