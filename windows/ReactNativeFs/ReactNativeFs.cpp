@@ -280,9 +280,19 @@ try
 
     StorageFolder srcFolder{ co_await StorageFolder::GetFolderFromPathAsync(srcDirectoryPath) };
     StorageFolder destFolder{ co_await StorageFolder::GetFolderFromPathAsync(destDirectoryPath) };
-    StorageFile file{ co_await srcFolder.GetFileAsync(srcFileName) };
-
-    co_await file.MoveAsync(destFolder, destFileName, NameCollisionOption::ReplaceExisting);
+    IStorageItem item{ co_await srcFolder.GetItemAsync(srcFileName) };
+    if (item.IsOfType(StorageItemTypes::Folder)) {
+        // StorageFile::MoveAsync cannot move directories. A same-volume rename
+        // moves the entire tree and fails without replacing an existing folder.
+        const auto targetPath = std::filesystem::path(destFolder.Path().c_str()) / destFileName.c_str();
+        if (!::MoveFileExW(item.Path().c_str(), targetPath.c_str(), 0)) {
+            winrt::throw_last_error();
+        }
+    }
+    else {
+        StorageFile file{ item.as<StorageFile>() };
+        co_await file.MoveAsync(destFolder, destFileName, NameCollisionOption::ReplaceExisting);
+    }
 
     promise.Resolve();
 }
