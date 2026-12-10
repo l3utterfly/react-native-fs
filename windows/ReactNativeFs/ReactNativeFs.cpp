@@ -650,26 +650,73 @@ winrt::fire_and_forget ReactNativeFs::readDir(
 ) noexcept
 try
 {
+    // Win32 enumeration is synchronous; keep it off the calling JS thread.
+    co_await winrt::resume_background();
+
     std::filesystem::path path(directory);
     path.make_preferred();
-    StorageFolder targetDirectory{ co_await StorageFolder::GetFolderFromPathAsync(path.c_str()) };
+    if (!path.is_absolute()) {
+        winrt::throw_hresult(E_INVALIDARG);
+    }
+    path = path.lexically_normal();
+
+    // Extended paths also support deep app-data trees and UNC shares. Return
+    // the caller's normalized path, rather than adding this prefix to JS paths.
+    std::wstring nativePath = path.wstring();
+    if (nativePath.rfind(L"\\\\?\\", 0) != 0) {
+        nativePath = nativePath.rfind(L"\\\\", 0) == 0
+            ? L"\\\\?\\UNC\\" + nativePath.substr(2)
+            : L"\\\\?\\" + nativePath;
+    }
+    const auto attributes = ::GetFileAttributesW(nativePath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        winrt::throw_hresult(HRESULT_FROM_WIN32(::GetLastError()));
+    }
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_DIRECTORY));
+    }
 
     std::vector<ReactNativeFsSpec_NativeReadDirResItemT> resultsArray;
+    WIN32_FIND_DATAW data{};
+    const auto pattern = std::filesystem::path(nativePath) / L"*";
+    struct FindHandle {
+        HANDLE value;
+        ~FindHandle() { if (value != INVALID_HANDLE_VALUE) ::FindClose(value); }
+    } search{ ::FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+        FindExSearchNameMatch, nullptr, 0) };
 
-    auto items{ co_await targetDirectory.GetItemsAsync() };
-    for (auto item : items)
-    {
-        auto properties{ co_await item.GetBasicPropertiesAsync() };
+    if (search.value == INVALID_HANDLE_VALUE) {
+        const auto error = ::GetLastError();
+        // A valid empty directory resolves to []; missing paths still reject.
+        if (error != ERROR_FILE_NOT_FOUND) {
+            winrt::throw_hresult(HRESULT_FROM_WIN32(error));
+        }
+        if (::GetFileAttributesW(nativePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            winrt::throw_hresult(HRESULT_FROM_WIN32(::GetLastError()));
+        }
+    }
+    else {
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+            // Match StorageFolder::GetItemsAsync's existing Windows visibility.
+            if (data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
 
-        ReactNativeFsSpec_NativeReadDirResItemT itemInfo;
-        itemInfo.ctime = winrt::clock::to_time_t(targetDirectory.DateCreated());
-        itemInfo.mtime = winrt::clock::to_time_t(properties.DateModified());
-        itemInfo.name = to_string(item.Name());
-        itemInfo.path = to_string(item.Path());
-        itemInfo.size = properties.Size();
-        itemInfo.type = item.IsOfType(StorageItemTypes::Folder) ? "1" : "0";
+            const bool isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            ReactNativeFsSpec_NativeReadDirResItemT itemInfo{};
+            itemInfo.ctime = static_cast<double>(winrt::clock::to_time_t(winrt::clock::from_file_time(data.ftCreationTime)));
+            itemInfo.mtime = static_cast<double>(winrt::clock::to_time_t(winrt::clock::from_file_time(data.ftLastWriteTime)));
+            itemInfo.name = winrt::to_string(data.cFileName);
+            itemInfo.path = winrt::to_string((path / data.cFileName).wstring());
+            itemInfo.size = isDirectory ? 0 : static_cast<double>(
+                (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
+            itemInfo.type = isDirectory ? "1" : "0";
+            resultsArray.push_back(std::move(itemInfo));
+        } while (::FindNextFileW(search.value, &data));
 
-        resultsArray.push_back(std::move(itemInfo));
+        const auto error = ::GetLastError();
+        if (error != ERROR_NO_MORE_FILES) {
+            winrt::throw_hresult(HRESULT_FROM_WIN32(error));
+        }
     }
 
     promise.Resolve(resultsArray);
@@ -678,6 +725,14 @@ catch (const hresult_error& ex)
 {
     // "Failed to read directory."
     promise.Reject(winrt::to_string(ex.message()).c_str());
+}
+catch (const std::exception& ex)
+{
+    promise.Reject(ex.what());
+}
+catch (...)
+{
+    promise.Reject("Failed to read directory.");
 }
 
 winrt::fire_and_forget ReactNativeFs::read(
