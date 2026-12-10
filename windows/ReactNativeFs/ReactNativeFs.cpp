@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <sstream>
 #include <stack>
+#include <vector>
 #include <windows.h>
 #include <winrt/Windows.Storage.FileProperties.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -275,6 +276,79 @@ ReactNativeFsSpec_Constants ReactNativeFs::GetConstants() noexcept
     return res;
 }
 
+// ---- Layla: Win32 long-path helpers ----
+// mkdir, copyFile, moveFile, unlink and stat use Win32 with extended-length paths.
+// Upstream's StorageFolder/StorageFile calls fail past MAX_PATH ("The filename or
+// extension is too long"), which deep trees such as a workspace node_modules exceed.
+
+// Absolute, '\'-separated and lexically normal; a trailing separator is dropped except
+// on a root. Relative paths are rejected, as the app only passes absolute ones.
+static std::filesystem::path LaylaNormalPath(std::wstring const& value)
+{
+    std::filesystem::path path(value);
+    path.make_preferred();
+    if (value.empty() || !path.is_absolute()) {
+        winrt::throw_hresult(E_INVALIDARG);
+    }
+    path = path.lexically_normal();
+    if (!path.has_filename() && path.has_relative_path()) {
+        path = path.parent_path();
+    }
+    return path;
+}
+
+// The extended-length spelling of a normal path, for native calls only.
+static std::wstring LaylaExtendedPath(std::filesystem::path const& path)
+{
+    std::wstring native = path.wstring();
+    if (native.rfind(L"\\\\?\\", 0) == 0) return native;
+    return native.rfind(L"\\\\", 0) == 0
+        ? L"\\\\?\\UNC\\" + native.substr(2)
+        : L"\\\\?\\" + native;
+}
+
+[[noreturn]] static void LaylaThrowWin32(DWORD error)
+{
+    winrt::throw_hresult(HRESULT_FROM_WIN32(error));
+}
+
+// Deletes a file or a whole directory tree. Links and junctions are removed themselves,
+// never what they point at. Read-only files are deleted too, as on Android and iOS.
+static void LaylaRemoveItem(std::wstring const& path, DWORD attributes)
+{
+    if (attributes & FILE_ATTRIBUTE_READONLY) {
+        ::SetFileAttributesW(path.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+    }
+    const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (directory && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        std::vector<std::pair<std::wstring, DWORD>> children;
+        WIN32_FIND_DATAW data{};
+        HANDLE search = ::FindFirstFileExW((path + L"\\*").c_str(), FindExInfoBasic, &data,
+            FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (search == INVALID_HANDLE_VALUE) {
+            const auto error = ::GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND) LaylaThrowWin32(error);
+        }
+        else {
+            do {
+                if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+                children.emplace_back(path + L"\\" + data.cFileName, data.dwFileAttributes);
+            } while (::FindNextFileW(search, &data));
+            const auto error = ::GetLastError();
+            ::FindClose(search);
+            if (error != ERROR_NO_MORE_FILES) LaylaThrowWin32(error);
+        }
+        // Delete after enumerating, so removals never disturb the open search.
+        for (auto const& [child, childAttributes] : children) {
+            LaylaRemoveItem(child, childAttributes);
+        }
+    }
+    if (!(directory ? ::RemoveDirectoryW(path.c_str()) : ::DeleteFileW(path.c_str()))) {
+        LaylaThrowWin32(::GetLastError());
+    }
+}
+// ---- end Layla Win32 long-path helpers ----
+
 winrt::fire_and_forget ReactNativeFs::mkdir(
   std::wstring directory,
   ReactNativeFsSpec_MkdirOptionsT options,
@@ -282,49 +356,39 @@ winrt::fire_and_forget ReactNativeFs::mkdir(
 ) noexcept
 try
 {
-    size_t pathLength{ directory.length() };
+    co_await winrt::resume_background();
 
-    if (pathLength <= 0) {
-        promise.Reject("Invalid path length");
-    }
-    else {
-        bool hasTrailingSlash{ directory[pathLength - 1] == '\\' || directory[pathLength - 1] == '/' };
-        std::filesystem::path path(hasTrailingSlash ? directory.substr(0, pathLength - 1) : directory);
-        path.make_preferred();
-
-        auto parentPath{ path.parent_path().wstring() };
-        std::stack<std::wstring> directoriesToMake;
-        directoriesToMake.push(path.filename().wstring());
-
-        StorageFolder folder{ nullptr };
-        while (folder == nullptr) {
-            try {
-                folder = co_await StorageFolder::GetFolderFromPathAsync(parentPath);
-            }
-            catch (const hresult_error& ex) {
-                hresult result{ ex.code() };
-                if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) {
-                    auto index{ parentPath.find_last_of('\\') };
-                    directoriesToMake.push(parentPath.substr(index + 1));
-                    parentPath = parentPath.substr(0, index);
-                }
-                else {
-                    promise.Reject(winrt::to_string(ex.message()).c_str());
-                }
-            }
+    // Like `mkdir -p`: create every missing ancestor; an existing directory is fine.
+    const auto path = LaylaNormalPath(directory);
+    std::vector<std::wstring> missing;
+    for (auto current = path; ; current = current.parent_path()) {
+        const auto native = LaylaExtendedPath(current);
+        const auto attributes = ::GetFileAttributesW(native.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) LaylaThrowWin32(ERROR_ALREADY_EXISTS);
+            break;
         }
-
-        while (!directoriesToMake.empty()) {
-            folder = co_await folder.CreateFolderAsync(directoriesToMake.top(), CreationCollisionOption::OpenIfExists);
-            directoriesToMake.pop();
+        const auto error = ::GetLastError();
+        if ((error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) || !current.has_relative_path()) {
+            LaylaThrowWin32(error);
         }
-        promise.Resolve();
+        missing.push_back(native);
     }
+    for (auto item = missing.rbegin(); item != missing.rend(); ++item) {
+        if (!::CreateDirectoryW(item->c_str(), nullptr) && ::GetLastError() != ERROR_ALREADY_EXISTS) {
+            LaylaThrowWin32(::GetLastError());
+        }
+    }
+    promise.Resolve();
 }
 catch (const hresult_error& ex)
 {
     // "Unexpected error while making directory."
     promise.Reject( winrt::to_string(ex.message()).c_str() );
+}
+catch (...)
+{
+    promise.Reject("Unexpected error while making directory.");
 }
 
 winrt::fire_and_forget ReactNativeFs::moveFile(
@@ -335,27 +399,18 @@ winrt::fire_and_forget ReactNativeFs::moveFile(
 ) noexcept
 try
 {
-    winrt::hstring srcDirectoryPath, srcFileName;
-    splitPath(srcPath, srcDirectoryPath, srcFileName);
+    co_await winrt::resume_background();
 
-    winrt::hstring destDirectoryPath, destFileName;
-    splitPath(destPath, destDirectoryPath, destFileName);
-
-    StorageFolder srcFolder{ co_await StorageFolder::GetFolderFromPathAsync(srcDirectoryPath) };
-    StorageFolder destFolder{ co_await StorageFolder::GetFolderFromPathAsync(destDirectoryPath) };
-    IStorageItem item{ co_await srcFolder.GetItemAsync(srcFileName) };
-    if (item.IsOfType(StorageItemTypes::Folder)) {
-        // StorageFile::MoveAsync cannot move directories. A same-volume rename
-        // moves the entire tree and fails without replacing an existing folder.
-        const auto targetPath = std::filesystem::path(destFolder.Path().c_str()) / destFileName.c_str();
-        if (!::MoveFileExW(item.Path().c_str(), targetPath.c_str(), 0)) {
-            winrt::throw_last_error();
-        }
-    }
-    else {
-        StorageFile file{ item.as<StorageFile>() };
-        co_await file.MoveAsync(destFolder, destFileName, NameCollisionOption::ReplaceExisting);
-    }
+    const auto source = LaylaExtendedPath(LaylaNormalPath(srcPath));
+    const auto target = LaylaExtendedPath(LaylaNormalPath(destPath));
+    const auto attributes = ::GetFileAttributesW(source.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) LaylaThrowWin32(::GetLastError());
+    // A directory is renamed as a whole tree; that needs the same volume and fails rather
+    // than replacing an existing destination. Files replace an existing file and may
+    // cross volumes, like StorageFile::MoveAsync with ReplaceExisting did.
+    const DWORD flags = (attributes & FILE_ATTRIBUTE_DIRECTORY)
+        ? 0 : MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED;
+    if (!::MoveFileExW(source.c_str(), target.c_str(), flags)) LaylaThrowWin32(::GetLastError());
 
     promise.Resolve();
 }
@@ -363,6 +418,10 @@ catch (const hresult_error& ex)
 {
     // "Failed to move file."
     promise.Reject(winrt::to_string(ex.message()).c_str());
+}
+catch (...)
+{
+    promise.Reject("Failed to move file.");
 }
 
 winrt::fire_and_forget ReactNativeFs::copyFile(
@@ -373,17 +432,18 @@ winrt::fire_and_forget ReactNativeFs::copyFile(
 ) noexcept
 try
 {
-    winrt::hstring srcDirectoryPath, srcFileName;
-    splitPath(srcPath, srcDirectoryPath, srcFileName);
+    co_await winrt::resume_background();
 
-    winrt::hstring destDirectoryPath, destFileName;
-    splitPath(destPath, destDirectoryPath, destFileName);
-
-    StorageFolder srcFolder{ co_await StorageFolder::GetFolderFromPathAsync(srcDirectoryPath) };
-    StorageFolder destFolder{ co_await StorageFolder::GetFolderFromPathAsync(destDirectoryPath) };
-    StorageFile file{ co_await srcFolder.GetFileAsync(srcFileName) };
-
-    co_await file.CopyAsync(destFolder, destFileName, NameCollisionOption::ReplaceExisting);
+    const auto source = LaylaExtendedPath(LaylaNormalPath(srcPath));
+    const auto target = LaylaExtendedPath(LaylaNormalPath(destPath));
+    const auto attributes = ::GetFileAttributesW(source.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) LaylaThrowWin32(::GetLastError());
+    // Only files, as before (StorageFolder::GetFileAsync rejected folders).
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) winrt::throw_hresult(E_INVALIDARG);
+    // Replaces an existing destination file; the destination folder must exist.
+    if (!::CopyFileExW(source.c_str(), target.c_str(), nullptr, nullptr, nullptr, 0)) {
+        LaylaThrowWin32(::GetLastError());
+    }
 
     promise.Resolve();
 }
@@ -391,6 +451,10 @@ catch (const hresult_error& ex)
 {
     // "Failed to copy file."
     promise.Reject(winrt::to_string(ex.message()).c_str());
+}
+catch (...)
+{
+    promise.Reject("Failed to copy file.");
 }
 
 void ReactNativeFs::copyFileAssets(std::string from, std::string into, ::React::ReactPromise<void>&& result) noexcept {
@@ -587,27 +651,24 @@ catch (const hresult_error& ex)
 winrt::fire_and_forget ReactNativeFs::unlink(std::wstring filePath, ReactPromise<void> promise) noexcept
 try
 {
-    size_t pathLength{ filePath.length() };
+    co_await winrt::resume_background();
 
-    if (pathLength <= 0) {
-        promise.Reject("Invalid path.");
-    }
-    else {
-        bool hasTrailingSlash{ filePath[pathLength - 1] == '\\' || filePath[pathLength - 1] == '/' };
-        std::filesystem::path path(hasTrailingSlash ? filePath.substr(0, pathLength - 1) : filePath);
-        path.make_preferred();
+    const auto path = LaylaNormalPath(filePath);
+    // Never recurse through a whole drive or share.
+    if (!path.has_relative_path()) winrt::throw_hresult(E_INVALIDARG);
+    const auto native = LaylaExtendedPath(path);
+    const auto attributes = ::GetFileAttributesW(native.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) LaylaThrowWin32(::GetLastError());
+    // Deletes permanently and recursively, like Android and iOS (upstream's
+    // StorageItem::DeleteAsync could send items to the Recycle Bin).
+    LaylaRemoveItem(native, attributes);
 
-        StorageFolder folder{ co_await StorageFolder::GetFolderFromPathAsync(path.parent_path().wstring()) };
-        auto target{ co_await folder.GetItemAsync(path.filename().wstring()) };
-        co_await target.DeleteAsync();
-
-        promise.Resolve();
-    }
+    promise.Resolve();
 }
 catch (const hresult_error& ex)
 {
     hresult result{ ex.code() };
-    if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) // FileNotFoundException
+    if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || result == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) // FileNotFoundException
     {
         promise.Reject(ReactError{ "ENOENT", "ENOENT: no such file or directory, open " + winrt::to_string(filePath) });
     }
@@ -616,6 +677,10 @@ catch (const hresult_error& ex)
         // "Failed to unlink file"
         promise.Reject( winrt::to_string(ex.message()).c_str() );
     }
+}
+catch (...)
+{
+    promise.Reject("Failed to unlink file");
 }
 
 
@@ -704,27 +769,24 @@ winrt::fire_and_forget ReactNativeFs::stat(
 ) noexcept
 try
 {
-    size_t pathLength{ filePath.length() };
+    co_await winrt::resume_background();
 
-    if (pathLength <= 0) {
-        promise.Reject("Invalid path.");
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    const auto native = LaylaExtendedPath(LaylaNormalPath(filePath));
+    if (!::GetFileAttributesExW(native.c_str(), GetFileExInfoStandard, &data)) {
+        LaylaThrowWin32(::GetLastError());
     }
-    else {
-        bool hasTrailingSlash{ filePath[pathLength - 1] == '\\' || filePath[pathLength - 1] == '/' };
-        std::filesystem::path path(hasTrailingSlash ? filePath.substr(0, pathLength - 1) : filePath);
-        path.make_preferred();
-
-        StorageFolder folder{ co_await StorageFolder::GetFolderFromPathAsync(path.parent_path().wstring()) };
-        IStorageItem item{ co_await folder.GetItemAsync(path.filename().wstring()) };
-
-        auto properties{ co_await item.GetBasicPropertiesAsync() };
-        ReactNativeFsSpec_NativeStatResultT fileInfo;
-        fileInfo.ctime = winrt::clock::to_time_t(item.DateCreated());
-        fileInfo.mtime = (properties.DateModified().time_since_epoch().count() - UNIX_EPOCH_IN_WINRT_INTERVAL) / 10000000.0;
-        fileInfo.size = properties.Size();
-        fileInfo.type = item.IsOfType(StorageItemTypes::Folder) ? "1" : "0";
-        promise.Resolve(fileInfo);
-    }
+    const bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const auto modified = static_cast<int64_t>(
+        (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime);
+    ReactNativeFsSpec_NativeStatResultT fileInfo;
+    fileInfo.ctime = static_cast<double>(winrt::clock::to_time_t(winrt::clock::from_file_time(data.ftCreationTime)));
+    // Fractional seconds, so a touch -> stat round trip keeps its milliseconds.
+    fileInfo.mtime = (modified - UNIX_EPOCH_IN_WINRT_INTERVAL) / 10000000.0;
+    fileInfo.size = directory ? 0 : static_cast<double>(
+        (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
+    fileInfo.type = directory ? "1" : "0";
+    promise.Resolve(fileInfo);
 }
 catch (...)
 {
