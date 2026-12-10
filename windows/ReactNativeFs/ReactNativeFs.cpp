@@ -964,6 +964,8 @@ winrt::fire_and_forget ReactNativeFs::downloadFile(
             promise.Reject("Failed to determine filename in path");
             co_return;
         }
+        // StorageFolder::GetFolderFromPathAsync rejects '/' separators.
+        filePath = path.wstring();
 
         //URL
         std::string fromURLString{ options.fromUrl };
